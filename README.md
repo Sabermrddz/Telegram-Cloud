@@ -48,7 +48,7 @@ npm start          # the real app — sign in with your Telegram account
 npm run demo       # explore the full UI with a local sample library (no Telegram login needed)
 ```
 
-Download the ready-made Windows installer from the [Releases page](https://github.com/Sabermrddz/Telegram-Cloud/releases/latest) (`Telegram-Cloud-Setup-<version>.exe`). Building it locally with `npm run dist` produces `dist/Telegram-Cloud-Setup-<version>.exe` and an unpacked build at `dist/win-unpacked/Telegram Cloud.exe`. The installer is not code-signed, so Windows SmartScreen may show a warning — choose "More info → Run anyway".
+The Windows installer is built locally and is not hosted in this repository. Run `npm run dist` to produce `dist/Telegram-Cloud-Setup-<version>.exe` and an unpacked build at `dist/win-unpacked/Telegram Cloud.exe`. The installer is not code-signed, so Windows SmartScreen may show a warning — choose "More info → Run anyway".
 
 ## First-time login
 
