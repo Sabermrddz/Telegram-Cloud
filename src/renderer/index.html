@@ -1,0 +1,92 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8" />
+  <meta http-equiv="Content-Security-Policy" content="default-src 'self'; script-src 'self'; style-src 'self' 'unsafe-inline'; img-src 'self' file: data: blob:; media-src 'self' file: blob: data:; font-src 'self' data:; connect-src 'none'; object-src 'none'; base-uri 'none'; form-action 'none'" />
+  <meta name="viewport" content="width=device-width, initial-scale=1" />
+  <title>Telegram Cloud</title>
+  <link rel="stylesheet" href="styles.css" />
+</head>
+<body>
+  <div id="splash" class="splash">
+    <div class="splash-mark">
+      <svg width="30" height="30" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M7 18.5a4.5 4.5 0 0 1-.55-8.97 6 6 0 0 1 11.6 1.44A4.2 4.2 0 0 1 17.4 18.5H7Z"/></svg>
+    </div>
+    <div class="splash-title">Telegram Cloud</div>
+    <div class="splash-sub" id="splash-sub">Waking up your personal cloud…</div>
+    <div class="spinner-dark" aria-hidden="true"></div>
+  </div>
+
+  <section id="login-view" class="login hidden" aria-label="Sign in"></section>
+  <section id="offline-view" class="offline hidden" aria-label="Connection problem"></section>
+
+  <div id="app-view" class="app hidden">
+    <aside class="sidebar">
+      <div class="brand">
+        <div class="brand-mark">
+          <svg width="24" height="24" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M7 18.5a4.5 4.5 0 0 1-.55-8.97 6 6 0 0 1 11.6 1.44A4.2 4.2 0 0 1 17.4 18.5H7Z"/></svg>
+        </div>
+        <div class="brand-text">
+          <span class="brand-name">Telegram Cloud</span>
+          <span class="brand-sub" id="brand-sub">Saved Messages drive</span>
+        </div>
+      </div>
+      <nav class="nav" id="sidebar-nav" aria-label="Library"></nav>
+      <div class="sidebar-foot">
+        <div class="user-chip" id="user-chip"></div>
+        <button id="logout-btn" class="sidebar-link" type="button" title="Sign out of Telegram"></button>
+      </div>
+    </aside>
+
+    <main class="main">
+      <header class="topbar">
+        <div class="search-wrap">
+          <span class="search-icon" id="search-icon" aria-hidden="true"></span>
+          <input id="search-input" type="search" placeholder="Search files, descriptions, tags…" autocomplete="off" spellcheck="false" aria-label="Search files" />
+        </div>
+        <div class="topbar-right">
+          <div class="select-wrap">
+            <select id="sort-select" aria-label="Sort files">
+              <option value="newest">Newest first</option>
+              <option value="oldest">Oldest first</option>
+              <option value="name">Name A–Z</option>
+              <option value="size">Largest first</option>
+            </select>
+            <span class="select-chevron" id="select-chevron" aria-hidden="true"></span>
+          </div>
+          <div class="view-toggle" role="group" aria-label="Layout">
+            <button type="button" data-view="list" id="view-list-btn" title="List view" aria-label="List view"></button>
+            <button type="button" data-view="grid" id="view-grid-btn" title="Grid view" aria-label="Grid view"></button>
+          </div>
+          <button id="sync-btn" class="btn btn-ghost" type="button" title="Sync with Saved Messages"></button>
+          <button id="upload-btn" class="btn btn-primary" type="button"></button>
+        </div>
+      </header>
+      <div class="content" id="content">
+        <div class="content-head">
+          <div>
+            <h1 id="view-title">All files</h1>
+            <p id="view-subtitle"></p>
+          </div>
+          <div class="sync-status" id="sync-status"></div>
+        </div>
+        <div id="file-area" class="file-area"></div>
+      </div>
+    </main>
+
+    <div id="transfer-tray" class="tray hidden" aria-live="polite"></div>
+  </div>
+
+  <div id="modal-root"></div>
+  <div id="toast-root" class="toast-root" aria-live="polite"></div>
+  <div id="drop-overlay" class="drop-overlay hidden" aria-hidden="true">
+    <div class="drop-card">
+      <div class="drop-icon" id="drop-icon"></div>
+      <h2>Drop to upload</h2>
+      <p>Release your files and they'll be saved to your Telegram Saved Messages.</p>
+    </div>
+  </div>
+
+  <script src="app.js"></script>
+</body>
+</html>

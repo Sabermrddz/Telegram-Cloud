@@ -1,0 +1,55 @@
+{
+  "name": "telegram-cloud",
+  "productName": "Telegram Cloud",
+  "version": "1.0.1",
+  "description": "Turn your Telegram Saved Messages into a private, searchable personal cloud drive.",
+  "author": "Telegram Cloud",
+  "license": "MIT",
+  "type": "commonjs",
+  "main": "src/main/main.js",
+  "scripts": {
+    "start": "electron .",
+    "demo": "electron . --demo",
+    "test": "node tests/meta.test.js",
+    "test:e2e": "node scripts/e2e.js",
+    "dist": "electron-builder --win"
+  },
+  "dependencies": {
+    "telegram": "^2.26.22"
+  },
+  "devDependencies": {
+    "electron": "^45.8.2",
+    "electron-builder": "^26.18.0",
+    "playwright-core": "^1.66.1"
+  },
+  "build": {
+    "appId": "com.telegramcloud.desktop",
+    "productName": "Telegram Cloud",
+    "directories": {
+      "output": "dist"
+    },
+    "files": [
+      "src/**/*",
+      "assets/**/*",
+      "build/icon.png",
+      "package.json"
+    ],
+    "win": {
+      "icon": "build/icon.png",
+      "artifactName": "Telegram-Cloud-Setup-${version}.${ext}",
+      "target": [
+        {
+          "target": "nsis",
+          "arch": [
+            "x64"
+          ]
+        }
+      ]
+    },
+    "nsis": {
+      "oneClick": false,
+      "allowToChangeInstallationDirectory": true,
+      "createDesktopShortcut": true
+    }
+  }
+}
