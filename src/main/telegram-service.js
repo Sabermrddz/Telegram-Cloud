@@ -3,12 +3,18 @@
 const fs = require('node:fs');
 const fsp = fs.promises;
 const path = require('node:path');
+const os = require('node:os');
 const { TelegramClient, Api, password: passwordUtils } = require('telegram');
 const { StringSession } = require('telegram/sessions');
 const { CustomFile } = require('telegram/client/uploads');
 const {
   extOf, extFromMime, kindFor, mimeFor, parseCaption, buildCaption, isPhotoCompressible, formatDateForName,
 } = require('./meta');
+const {
+  multipartPlan, newGroupId, manifestFileName, isManifestFileName, partFileName,
+  isPartFileName, isPartCaption, partCaption, buildManifest, parseManifest,
+  multipartItemFromManifest, isMultipartItem, splitFileRange, sha256File, appendFileTo, safeUnlink,
+} = require('./multipart');
 
 const PHOTO_MAX_BYTES = 10 * 1024 * 1024;
 const AUTH_ERROR_CODES = new Set([
@@ -202,10 +208,42 @@ function itemFromMessage(msg) {
   return null;
 }
 
+async function downloadMediaToFile(client, msg, outputFile, progressCallback) {
+  const output = fs.createWriteStream(outputFile);
+  let streamError = null;
+  const closed = new Promise((resolve, reject) => {
+    output.once('error', (err) => { streamError = err; });
+    output.once('close', () => streamError ? reject(streamError) : resolve());
+  });
+  let writerClosed = false;
+  const writer = {
+    write(chunk) {
+      return new Promise((resolve, reject) => {
+        output.write(chunk, (err) => err ? reject(err) : resolve());
+      });
+    },
+    close() { writerClosed = true; output.end(); },
+  };
+  try {
+    const download = client.downloadMedia(msg, { outputFile: writer, progressCallback });
+    const completed = (async () => {
+      await download;
+      if (!writerClosed) output.end();
+    })();
+    await Promise.all([completed, closed]);
+  } catch (err) {
+    output.destroy();
+    await closed.catch(() => {});
+    throw err;
+  }
+}
+
 class TelegramService {
-  constructor({ cacheDir, onAuth } = {}) {
+  constructor({ cacheDir, onAuth, multipartThreshold, partSize } = {}) {
     this.cacheDir = cacheDir;
     this.onAuth = onAuth || (() => {});
+    this.multipartThreshold = multipartThreshold;
+    this.partSize = partSize;
     this._client = null;
     this._me = null;
     this._pending = null;
@@ -221,7 +259,7 @@ class TelegramService {
       floodSleepThreshold: 10,
       deviceModel: 'Telegram Cloud Desktop',
       systemVersion: 'Windows',
-      appVersion: '1.0.1',
+      appVersion: '1.0.2',
       langCode: 'en',
     };
   }
@@ -352,16 +390,158 @@ class TelegramService {
 
   async sync(onProgress) {
     const client = this._requireClient();
-    const items = [];
+    const raw = [];
     let count = 0;
     for await (const msg of client.iterMessages('me', {})) {
       count++;
       const item = itemFromMessage(msg);
-      if (item) items.push(item);
-      if (count % 20 === 0 && onProgress) onProgress(items.length);
+      if (item) raw.push({ item, msg });
+      if (count % 20 === 0 && onProgress) onProgress(raw.length);
     }
+    const byId = new Map(raw.map((entry) => [entry.item.id, entry]));
+    const manifestEntries = [];
+    const normalEntries = [];
+    for (const entry of raw) {
+      const { item, msg } = entry;
+      if (item.mediaType === 'document' && isManifestFileName(item.fileName)) {
+        if (!Number.isFinite(item.size) || item.size > 16 * 1024 * 1024) {
+          normalEntries.push(entry);
+          continue;
+        }
+        let buf = null;
+        try {
+          buf = await client.downloadMedia(msg, {});
+        } catch (e) {
+          normalEntries.push(entry);
+          continue;
+        }
+        let manifest = null;
+        try {
+          const text = Buffer.isBuffer(buf) ? buf.toString('utf8') : Buffer.from(buf || '').toString('utf8');
+          manifest = parseManifest(JSON.parse(text));
+        } catch (e) { manifest = null; }
+        if (manifest && manifestFileName(manifest.groupId) === item.fileName) manifestEntries.push({ manifest, item, msg });
+        else normalEntries.push(entry);
+      } else {
+        normalEntries.push(entry);
+      }
+    }
+    const logical = [];
+    const claimed = new Set();
+    for (const { manifest, item } of manifestEntries) {
+      const trustedPartIds = new Set();
+      for (const p of manifest.parts) {
+        const entry = byId.get(p.messageId);
+        if (entry && entry.item.mediaType === 'document' && isPartFileName(entry.item.fileName) && entry.item.fileName === p.fileName && entry.item.size === p.size && entry.item.caption === partCaption(p.index, manifest.parts.length)) {
+          trustedPartIds.add(p.messageId);
+          claimed.add(p.messageId);
+        }
+      }
+      claimed.add(item.id);
+      logical.push(multipartItemFromManifest(manifest, {
+        id: item.id,
+        caption: item.caption,
+        date: item.date,
+        presentIds: trustedPartIds,
+      }));
+    }
+    const items = [];
+    for (const { item } of normalEntries) {
+      if (claimed.has(item.id)) continue;
+      if (isPartFileName(item.fileName) && isPartCaption(item.caption)) continue;
+      items.push(item);
+    }
+    items.push(...logical);
     if (onProgress) onProgress(items.length);
     return items;
+  }
+
+  async _sendDocument(client, { filePath, fileName, mime, caption, onProgress }) {
+    const stat = await fsp.stat(filePath);
+    const custom = new CustomFile(fileName, stat.size, filePath);
+    const inputFile = await client.uploadFile({ file: custom, workers: 4, onProgress });
+    const attributes = [new Api.DocumentAttributeFilename({ fileName })];
+    const media = new Api.InputMediaUploadedDocument({
+      file: inputFile,
+      mimeType: mime || 'application/octet-stream',
+      attributes,
+      forceFile: true,
+    });
+    const peer = await client.getInputEntity('me');
+    const request = new Api.messages.SendMedia({ peer, media, message: caption || '' });
+    const result = await client.invoke(request);
+    let msg = null;
+    try {
+      msg = client._getResponseMessage(request, result, peer);
+    } catch (e) {
+      msg = null;
+    }
+    if (!msg || typeof msg.id !== 'number') {
+      const recent = await client.getMessages('me', { limit: 1 });
+      msg = recent && recent[0];
+    }
+    return msg;
+  }
+
+  async _sendMultipart({ client, filePath, fileName, ext, mime, caption, plan, onProgress }) {
+    const stat = await fsp.stat(filePath);
+    const total = stat.size;
+    const count = plan.partCount;
+    const chunkSizeLimit = plan.partSize;
+    const groupId = newGroupId();
+    const tmpDir = await fsp.mkdtemp(path.join(os.tmpdir(), 'tgcloud-upload-'));
+    const uploadedIds = [];
+    let manifestId = null;
+    try {
+      const parts = [];
+      for (let i = 0; i < count; i++) {
+        const start = i * chunkSizeLimit;
+        const end = Math.min(total, start + chunkSizeLimit);
+        const chunkSize = end - start;
+        const tmpPath = path.join(tmpDir, `chunk-${String(i).padStart(4, '0')}`);
+        const { sha256 } = await splitFileRange(filePath, start, end, tmpPath);
+        const pName = partFileName(fileName, i, count);
+        const progress = (p) => {
+          if (!onProgress) return;
+          const ratio = Math.max(0, Math.min(1, Number(p) || 0));
+          onProgress(Math.min(0.995, (start + chunkSize * ratio) / total));
+        };
+        const msg = await this._sendDocument(client, {
+          filePath: tmpPath, fileName: pName, mime: 'application/octet-stream',
+          caption: partCaption(i, count), onProgress: progress,
+        });
+        await safeUnlink(tmpPath);
+        if (!msg || typeof msg.id !== 'number') throw localError(`Telegram did not confirm part ${i + 1} of ${count}.`);
+        uploadedIds.push(Number(msg.id));
+        parts.push({ index: i, messageId: Number(msg.id), fileName: pName, size: chunkSize, sha256 });
+      }
+      const manifest = buildManifest({
+        groupId, name: fileName, size: total, ext, mime, parts,
+        partSize: chunkSizeLimit, createdAt: Math.floor(Date.now() / 1000),
+      });
+      const mName = manifestFileName(groupId);
+      const mPath = path.join(tmpDir, 'manifest.json');
+      await fsp.writeFile(mPath, JSON.stringify(manifest, null, 2), 'utf8');
+      const manifestMsg = await this._sendDocument(client, {
+        filePath: mPath, fileName: mName, mime: 'application/json', caption,
+      });
+      if (!manifestMsg || typeof manifestMsg.id !== 'number') throw localError('Telegram did not confirm the multi-part manifest.');
+      manifestId = Number(manifestMsg.id);
+      const item = multipartItemFromManifest(manifest, {
+        id: manifestId, caption, date: Number(manifestMsg.date) || Math.floor(Date.now() / 1000),
+      });
+      if (onProgress) onProgress(1);
+      return item;
+    } catch (err) {
+      const cleanup = uploadedIds.slice();
+      if (manifestId) cleanup.push(manifestId);
+      if (cleanup.length) {
+        try { await client.deleteMessages('me', cleanup, { revoke: true }); } catch (e) { /* ignore */ }
+      }
+      throw err;
+    } finally {
+      await fsp.rm(tmpDir, { recursive: true, force: true }).catch(() => {});
+    }
   }
 
   async sendFile({ filePath, fileName, mode, tags, description, onProgress }) {
@@ -371,40 +551,26 @@ class TelegramService {
     const mime = mimeFor(ext);
     const stat = await fsp.stat(filePath);
     const compress = mode === 'compressed' && isPhotoCompressible(ext) && stat.size <= PHOTO_MAX_BYTES;
-    let msg = null;
 
     if (compress) {
-      msg = await client.sendFile('me', {
+      const msg = await client.sendFile('me', {
         file: filePath,
         caption,
         forceDocument: false,
         parseMode: false,
         progressCallback: onProgress,
       });
-    } else {
-      const custom = new CustomFile(fileName, stat.size, filePath);
-      const inputFile = await client.uploadFile({ file: custom, workers: 4, onProgress });
-      const attributes = [new Api.DocumentAttributeFilename({ fileName })];
-      const media = new Api.InputMediaUploadedDocument({
-        file: inputFile,
-        mimeType: mime,
-        attributes,
-        forceFile: true,
-      });
-      const peer = await client.getInputEntity('me');
-      const request = new Api.messages.SendMedia({ peer, media, message: caption });
-      const result = await client.invoke(request);
-      try {
-        msg = client._getResponseMessage(request, result, peer);
-      } catch (e) {
-        msg = null;
-      }
-      if (!msg || typeof msg.id !== 'number') {
-        const recent = await client.getMessages('me', { limit: 1 });
-        msg = recent && recent[0];
-      }
+      const item = itemFromMessage(msg);
+      if (!item) throw localError('Telegram accepted the upload but did not return the saved file.');
+      return item;
     }
 
+    const plan = multipartPlan(stat.size, this.multipartThreshold, this.partSize);
+    if (plan.multipart) {
+      return this._sendMultipart({ client, filePath, fileName, ext, mime, caption, plan, onProgress });
+    }
+
+    const msg = await this._sendDocument(client, { filePath, fileName, mime, caption, onProgress });
     const item = itemFromMessage(msg);
     if (!item) throw localError('Telegram accepted the upload but did not return the saved file.');
     return item;
@@ -420,9 +586,15 @@ class TelegramService {
 
   async downloadFile({ id, item, destPath, onProgress }) {
     const client = this._requireClient();
+    if (isMultipartItem(item)) {
+      return this._downloadMultipart({ client, item, destPath, onProgress });
+    }
     const msg = await this._getMessage(id);
     if (!msg) throw localError('This file is no longer in your Saved Messages. Sync to refresh the list.');
-    await fsp.mkdir(path.dirname(destPath), { recursive: true });
+    const dir = path.dirname(destPath);
+    await fsp.mkdir(dir, { recursive: true });
+    const tmpDir = await fsp.mkdtemp(path.join(dir, '.tgcloud-download-'));
+    const tmpPath = path.join(tmpDir, 'download.tmp');
     let lastEmit = 0;
     const cb = (downloaded, total) => {
       let p = 0;
@@ -436,17 +608,90 @@ class TelegramService {
       }
     };
     try {
-      await client.downloadMedia(msg, { outputFile: destPath, progressCallback: cb });
-    } catch (err) {
-      try { await fsp.unlink(destPath); } catch (e) { /* ignore */ }
-      throw err;
+      await downloadMediaToFile(client, msg, tmpPath, cb);
+      if (item && item.mediaType === 'document' && Number(item.size) > 0) {
+        const st = await fsp.stat(tmpPath);
+        if (st.size !== Number(item.size)) {
+          throw localError('The downloaded file is incomplete. Download cancelled; the original file was not changed.');
+        }
+      }
+      await fsp.rename(tmpPath, destPath);
+      if (onProgress) onProgress(1);
+      return destPath;
+    } finally {
+      await fsp.rm(tmpDir, { recursive: true, force: true }).catch(() => {});
     }
-    return destPath;
+  }
+
+  async _downloadMultipart({ client, item, destPath, onProgress }) {
+    const parts = Array.isArray(item.parts) ? item.parts.slice().sort((a, b) => a.index - b.index) : [];
+    if (!parts.length) throw localError('This multi-part file has no parts to download.');
+    const missing = parts.find((p) => p.missing);
+    if (missing) {
+      throw localError(`Part ${missing.index + 1} of ${parts.length} is missing from your Saved Messages. Download cancelled; the original file was not changed.`);
+    }
+    const dir = path.dirname(destPath);
+    await fsp.mkdir(dir, { recursive: true });
+    const tmpDir = await fsp.mkdtemp(path.join(dir, '.tgcloud-download-'));
+    const outPath = path.join(tmpDir, 'assembled.tmp');
+    const expectedSizes = parts.map((p) => Number(p.size) || 0);
+    const summed = expectedSizes.reduce((a, b) => a + b, 0);
+    const expectedTotal = Number(item.size) || summed || 0;
+    let bytesBefore = 0;
+    try {
+      await fsp.writeFile(outPath, '');
+      for (let i = 0; i < parts.length; i++) {
+        const part = parts[i];
+        const tmpPart = path.join(tmpDir, `part-${String(i).padStart(4, '0')}`);
+        const msg = await this._getMessage(part.messageId);
+        if (!msg || msg.className === 'MessageEmpty') {
+          throw localError(`Part ${i + 1} of ${parts.length} is missing from your Saved Messages. Download cancelled; the original file was not changed.`);
+        }
+        let lastEmit = 0;
+        const cb = (downloaded, total) => {
+          const d = Number(downloaded && downloaded.toString ? downloaded.toString() : downloaded || 0);
+          const t = Number(total && total.toString ? total.toString() : total || 0);
+          const ratio = t > 0 ? Math.max(0, Math.min(1, d / t)) : 0;
+          const now = Date.now();
+          if (onProgress && (now - lastEmit > 100 || ratio >= 1)) {
+            lastEmit = now;
+            const denom = expectedTotal || summed || 1;
+            onProgress(Math.max(0, Math.min(1, (bytesBefore + expectedSizes[i] * ratio) / denom)));
+          }
+        };
+        await downloadMediaToFile(client, msg, tmpPart, cb);
+        const partStat = await fsp.stat(tmpPart);
+        if (expectedSizes[i] > 0 && partStat.size !== expectedSizes[i]) {
+          throw localError(`Part ${i + 1} of ${parts.length} is incomplete. Download cancelled; the original file was not changed.`);
+        }
+        if (part.sha256) {
+          const actualHash = await sha256File(tmpPart);
+          if (actualHash !== part.sha256) {
+            throw localError(`Part ${i + 1} of ${parts.length} failed its integrity check. Download cancelled; the original file was not changed.`);
+          }
+        }
+        await appendFileTo(tmpPart, outPath);
+        bytesBefore += partStat.size;
+        await safeUnlink(tmpPart);
+      }
+      const finalStat = await fsp.stat(outPath);
+      if (expectedTotal > 0 && finalStat.size !== expectedTotal) {
+        throw localError('The reassembled file size does not match the original. Download cancelled; the original file was not changed.');
+      }
+      await fsp.rename(outPath, destPath);
+      if (onProgress) onProgress(1);
+      return destPath;
+    } finally {
+      await fsp.rm(tmpDir, { recursive: true, force: true }).catch(() => {});
+    }
   }
 
   async getPreviewPath(item) {
     const client = this._requireClient();
     if (!this.cacheDir) throw localError('Preview cache is unavailable.');
+    if (isMultipartItem(item)) {
+      throw localError('Preview is not available for multi-part files. Download the file to reassemble the original.');
+    }
     const safeExt = String(item.ext || 'bin').replace(/[^a-z0-9]/gi, '').slice(0, 8) || 'bin';
     const out = path.join(this.cacheDir, `${Number(item.id)}.${safeExt}`);
     try {
@@ -458,8 +703,7 @@ class TelegramService {
     await fsp.mkdir(this.cacheDir, { recursive: true });
     const tmp = `${out}.${process.pid}.part`;
     try {
-      await client.downloadMedia(msg, { outputFile: tmp });
-      try { await fsp.unlink(out); } catch (e) { /* ignore */ }
+      await downloadMediaToFile(client, msg, tmp);
       await fsp.rename(tmp, out);
     } catch (err) {
       try { await fsp.unlink(tmp); } catch (e) { /* ignore */ }

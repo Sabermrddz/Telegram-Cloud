@@ -14,12 +14,13 @@ Upload files straight into your own Telegram account, tag and describe them, fil
   - **Compressed** — sent as a Telegram photo; Telegram re-encodes it and may lower its resolution (JPG/PNG under 10 MB).
   - **As file (Original)** — sent with `forceFile`, keeping every byte, the original filename and extension.
   - Other file types are always uploaded as original files. "Remember my choice" saves the default for the next upload.
+- **Large files (over Telegram's 2 GB per-file limit)** — automatically split into 1900 MiB Telegram documents plus a JSON manifest, shown as one library item with a `Multi-part · N parts` badge, and verified and reassembled into the original single file on download.
 - **Tags + description** on every upload. Tags are written into the Telegram caption as hashtags (so they are visible and searchable inside any Telegram app too) and mirrored into a local index for instant filtering.
 - **Smart categories** based on file extension / MIME / Telegram media class: All files, Images, Videos, Audio, Documents, Archives, Other.
 - **Search** across filenames, descriptions, tags and captions.
 - **Sort** by newest, oldest, name or size. **List and grid** layouts.
 - **Preview** images, videos and audio inline (fetched from Telegram and cached locally), with a document card for other types.
-- **Download** original files to any folder, with live progress and a "Show in folder" shortcut.
+- **Download** original files to any folder, with live progress and a "Show in folder" shortcut. Files are written to a temporary file first, so an existing destination is replaced only after the download completes.
 - **Edit details** (description + tags) on any file — updates the caption of the original Telegram message.
 - **Delete** removes the file from Saved Messages on every Telegram device (with confirmation).
 - **Sync** on startup and on demand; cached library shows instantly while syncing.
@@ -94,6 +95,19 @@ Telegram treats these as clickable hashtags, so they are searchable in official 
 
 Telegram's own limits apply: 2 GB per file on free accounts, 4 GB with Telegram Premium.
 
+### Large files (over 2 GB)
+
+Files larger than 2,000,000,000 bytes are uploaded in parts so each Telegram document stays below Telegram's 2 GB per-file limit:
+
+- The original is split into chunks of 1900 MiB. Each chunk is uploaded as a document named `<original>.part001of004.tgpart`, with a `Telegram Cloud part 1 of 4` caption.
+- A small manifest (`.tgcloud-manifest-<id>.json`) is uploaded last. It records the original filename, size, MIME type, tags/description, and the Telegram message ID, size and SHA-256 of every part.
+- The library shows **one logical file** with a `Multi-part · N parts` badge, not the individual parts. Parts and manifests are hidden during sync. If a part is missing in Telegram, the item shows `Incomplete` and download is refused.
+- Download verifies each part's size and SHA-256, streams the parts into a temporary assembled file in the chosen folder, checks the total size, then renames it to the original filename. On any failure the existing destination is untouched and the temporary files are removed. The destination drive needs free space for roughly the original's size, in addition to any existing file being replaced.
+- Deleting a multi-part item removes all its parts and manifest. Editing details updates the manifest caption. Preview shows a summary card instead of streaming.
+- In Telegram itself the parts are ordinary documents. Do not delete or rename them there; manage multi-part files from Telegram Cloud.
+
+Single-file uploads, downloads, previews and captions are unchanged for files up to the 2,000,000,000-byte threshold.
+
 ## Where your data lives
 
 | Path | Contents |
@@ -113,6 +127,7 @@ src/
   main/
     main.js              Electron main process, IPC handlers, window, sync orchestration
     telegram-service.js  GramJS/MTProto service: login, sync, upload, download, preview, edit, delete
+    multipart.js         Multi-part naming, manifest, hashing, splitting and reassembly helpers
     demo-service.js      Local sample backend used by `npm run demo` and the E2E test
     store.js             Atomic JSON storage + encrypted auth storage
     meta.js              Extension/kind classification, tag + caption parsing, formatting helpers
@@ -124,7 +139,9 @@ src/
 assets/demo/             Sample images for demo mode
 build/icon.png           App icon
 tests/meta.test.js       Unit tests for metadata/caption/error helpers
+tests/multipart.test.js  Unit tests for multi-part planning, manifests, hashing and service orchestration
 scripts/e2e.js           Playwright-driven Electron end-to-end test
+scripts/e2e-multipart.js Multi-part upload/download end-to-end test against the demo backend
 ```
 
 ## Security notes
@@ -137,12 +154,13 @@ scripts/e2e.js           Playwright-driven Electron end-to-end test
 ## Development
 
 ```powershell
-npm test           # unit tests (14 checks)
-npm run test:e2e   # launches Electron with the demo backend and drives the full UI (63 checks)
+npm test           # unit tests (14 metadata/caption checks + 10 multi-part/transfer checks)
+npm run test:e2e   # launches Electron with the demo backend and drives the full UI (65 checks + 41 multi-part checks)
+npm run test:e2e:multipart  # only the multi-part end-to-end test
 npm run dist       # builds the Windows NSIS installer + win-unpacked into dist/
 ```
 
-`npm run test:e2e` covers: login screen, category filters, sidebar tag filters, search, list/grid toggle, drag-sheet upload modal, tags via Enter, Compressed vs As-file handling, transfer tray completion, preview (document + decoded image), edit details, download bytes, delete confirmation, manual sync, sign-out and the full code + 2FA sign-in flow, all against the local demo backend. The test drives real Electron windows through `playwright-core`; screenshots are written to `artifacts/`.
+`npm run test:e2e` covers: login screen, category filters, sidebar tag filters, search, list/grid toggle, drag-sheet upload modal, tags via Enter, Compressed vs As-file handling, transfer tray completion, preview (document + decoded image), edit details, download bytes, delete confirmation, manual sync, sign-out and the full code + 2FA sign-in flow, all against the local demo backend. The multi-part E2E test uses a lowered threshold in demo mode: it uploads a 200 KB file as four parts, checks the upload hints and `Multi-part · 4 parts` badges in list and grid views, downloads and compares bytes with the original, verifies sync and relaunch persistence, and confirms that deleting removes every `.tgpart` part. Both tests drive real Electron windows through `playwright-core`; the main UI test also writes screenshots to `artifacts/`.
 
 The real Telegram path was additionally probed with dummy credentials inside the packaged app: it connects to Telegram and surfaces `API ID or API hash is incorrect` in the login form.
 
@@ -153,7 +171,7 @@ The real Telegram path was additionally probed with dummy credentials inside the
 - Uploads are sequential (one file at a time) to keep progress reliable.
 - No folder tree beyond categories + tags; tags are the organization layer.
 - Inline previews download the whole file to a local cache first (no streaming video/audio preview yet).
-- Files larger than 2 GB (or 4 GB with Premium) are rejected by Telegram; the error is shown in the tray.
+- Multi-part uploads (files over 2,000,000,000 bytes) are tested against the demo backend with lowered thresholds and a simulated Telegram client in unit tests; a real-account transfer of an actual >2 GB file has not been exercised here. Parts upload sequentially, inline preview is not available for multi-part files, and each part counts against your Telegram storage.
 - The Windows installer is unsigned.
 
 ## License

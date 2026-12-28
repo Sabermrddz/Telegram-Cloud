@@ -15,6 +15,7 @@
     audio: '<path d="M9 18V5l11-2v13"/><circle cx="6" cy="18" r="3"/><circle cx="17" cy="16" r="3"/>',
     document: '<path d="M14 2H7a2 2 0 0 0-2 2v16a2 2 0 0 0 2 2h10a2 2 0 0 0 2-2V7z"/><path d="M14 2v5h5"/><path d="M8.5 12h7M8.5 16h7"/>',
     archive: '<rect x="3" y="3" width="18" height="5" rx="1.2"/><path d="M5 8v11a2 2 0 0 0 2 2h10a2 2 0 0 0 2-2V8"/><path d="M10 12h4"/>',
+    parts: '<path d="m12 3 9 5-9 5-9-5 9-5Z"/><path d="m3 12 9 5 9-5"/><path d="m3 16 9 5 9-5"/>',
     other: '<path d="M4 20h16a2 2 0 0 0 2-2V8a2 2 0 0 0-2-2h-7.5L10 3.5H4a2 2 0 0 0-2 2V18a2 2 0 0 0 2 2Z"/>',
     hash: '<path d="M4 9h16M4 15h16M10 3 8 21M16 3l-2 18"/>',
     search: '<circle cx="11" cy="11" r="7"/><path d="m21 21-4.3-4.3"/>',
@@ -75,6 +76,19 @@
   function kindCls(kind) { return KINDS.includes(kind) ? kind : 'other'; }
   function kindIcon(kind) { return KINDS.includes(kind) ? kind : 'other'; }
   function kindLabel(kind) { return KIND_LABEL[kind] || 'File'; }
+  function isMultipart(it) { return !!(it && it.mediaType === 'multipart' && Array.isArray(it.parts) && it.parts.length); }
+  function partCountOf(it) { return isMultipart(it) ? (Number(it.partCount) || it.parts.length) : 1; }
+  function isIncompleteParts(it) { return isMultipart(it) && (it.complete === false || (it.parts || []).some((p) => p.missing)); }
+  function multipartBadge(it) {
+    if (!isMultipart(it)) return '';
+    const count = partCountOf(it);
+    const incomplete = isIncompleteParts(it);
+    const label = `${incomplete ? 'Incomplete' : 'Multi-part'} · ${plural(count, 'part')}`;
+    const title = incomplete
+      ? 'Some parts are missing from Saved Messages'
+      : `Stored as ${plural(count, 'part')} in Saved Messages; downloading reassembles one original file`;
+    return `<span class="part-badge${incomplete ? ' incomplete' : ''}" title="${escAttr(title)}">${icon('parts', 12)}<span>${esc(label)}</span></span>`;
+  }
 
   function normalizeTag(raw) {
     const t = String(raw == null ? '' : raw).trim().replace(/^#+/, '').replace(/[\s-]+/g, '_')
@@ -251,6 +265,7 @@
   function applySnapshot(s) {
     state.demo = !!s.demo;
     if (s.screen === 'login') {
+      state.previewCache.clear();
       state.screen = 'login';
       state.items = [];
       state.transfers = [];
@@ -276,6 +291,7 @@
       return;
     }
     if (s.screen === 'app') {
+      if (state.me && s.me && Number(state.me.id) !== Number(s.me.id)) state.previewCache.clear();
       state.me = s.me;
       state.items = Array.isArray(s.items) ? s.items : [];
       state.lastSyncAt = Number(s.lastSyncAt) || 0;
@@ -856,6 +872,7 @@
   function rowHtml(it) {
     const nameAttr = escAttr(it.fileName);
     const kind = kindCls(it.kind);
+    const multi = isMultipart(it);
     const metaBits = [];
     if (it.ext) metaBits.push(esc(it.ext.toUpperCase()));
     else metaBits.push(esc(kindLabel(kind)));
@@ -866,7 +883,7 @@
           <div class="file-icon k-${kind}">${icon(kindIcon(kind), 21)}</div>
           <div class="file-text">
             <div class="file-name" title="${nameAttr}">${esc(it.fileName)}</div>
-            <div class="file-meta">${metaBits.join(' <span class="sep">·</span> ')}</div>
+            <div class="file-meta">${metaBits.join(' <span class="sep">·</span> ')}${multi ? ` <span class="sep">·</span> ${multipartBadge(it)}` : ''}</div>
           </div>
         </div>
         <div class="file-tags">${tagsHtml(it, true)}</div>
@@ -879,6 +896,7 @@
     const nameAttr = escAttr(it.fileName);
     const kind = kindCls(it.kind);
     const tags = it.tags || [];
+    const badge = multipartBadge(it);
     return `
       <div class="file-card" tabindex="0" data-id="${it.id}" data-action="preview" aria-label="Open ${nameAttr}">
         <div class="card-top">
@@ -887,6 +905,7 @@
         </div>
         <div class="card-name" title="${nameAttr}">${esc(it.fileName)}</div>
         <div class="card-meta">${fmtSize(it.size)}${it.date ? ` · ${esc(fmtDate(it.date))}` : ''}</div>
+        ${badge ? `<div class="card-badges">${badge}</div>` : ''}
         <div class="card-tags">${tags.length ? tags.slice(0, 6).map((t) => `<button type="button" class="tag-chip" data-action="filter-tag" data-tag="${escAttr(t)}" title="Filter by #${escAttr(t)}">#${esc(t)}</button>`).join('') : ''}</div>
       </div>`;
   }
@@ -1013,6 +1032,7 @@
     if (!d) return;
     const compressible = d.files.filter((f) => f.compressible);
     const hasCompressible = compressible.length > 0;
+    const multipartFiles = d.files.filter((f) => Number(f.partCount) > 1);
     const totalBytes = d.files.reduce((sum, f) => sum + (Number(f.size) || 0), 0);
     const n = d.files.length;
 
@@ -1021,7 +1041,7 @@
         <div class="file-icon k-${kindCls(f.kind)}">${icon(kindIcon(f.kind), 17)}</div>
         <div class="upload-file-text">
           <div class="upload-file-name" title="${escAttr(f.name)}">${esc(f.name)}</div>
-          <div class="upload-file-meta">${fmtSize(f.size)} · ${esc(kindLabel(f.kind))}${f.compressible ? ' · can be compressed' : ''}</div>
+          <div class="upload-file-meta">${fmtSize(f.size)} · ${esc(kindLabel(f.kind))}${f.compressible ? ' · can be compressed' : ''}${Number(f.partCount) > 1 ? ` · stored as ${plural(Number(f.partCount), 'part')}` : ''}</div>
         </div>
         <button type="button" class="icon-btn" data-remove-upload="${i}" title="Remove from upload" aria-label="Remove ${escAttr(f.name)} from upload">${icon('x', 15)}</button>
       </div>`).join('');
@@ -1039,7 +1059,7 @@
           <label class="mode-card">
             <input type="radio" name="upload-mode" value="file"${d.mode === 'file' ? ' checked' : ''} />
             <span class="mode-dot"></span>
-            <span class="mode-copy"><strong>As file <span class="pill">Original</span></strong><span>Keeps full quality and the original filename. Any type, up to 2 GB (4 GB with Premium).</span></span>
+            <span class="mode-copy"><strong>As file <span class="pill">Original</span></strong><span>Keeps full quality and the original filename. Large files are split into parts automatically.</span></span>
           </label>
         </div>
         <div class="remember-row"><label class="remember"><input type="checkbox" id="upload-remember"${d.remember ? ' checked' : ''} /> Remember my choice</label></div>
@@ -1077,7 +1097,7 @@
             <div class="form-group" id="upload-quality">${qualityHtml}</div>
           </div>
           <div class="modal-foot">
-            <span class="modal-foot-note">${hasCompressible ? `${plural(compressible.length, 'photo')} can be compressed; everything else uploads as a file.` : 'All files are uploaded as originals.'}</span>
+            <span class="modal-foot-note">${multipartFiles.length ? `Large files are stored in multiple parts and reassembled into one file on download.${hasCompressible ? ` ${plural(compressible.length, 'photo')} can be compressed.` : ''}` : hasCompressible ? `${plural(compressible.length, 'photo')} can be compressed; everything else uploads as a file.` : 'All files are uploaded as originals.'}</span>
             <button class="btn btn-ghost" type="button" data-modal-close>Cancel</button>
             <button class="btn btn-primary" id="upload-submit" type="button">${icon('upload', 17)}<span>Upload ${plural(n, 'file')}</span></button>
           </div>
@@ -1477,7 +1497,7 @@
     modalOpened('preview');
     const seq = ++state.previewSeq;
     state.preview = { id, seq, loading: false, error: '', url: state.previewCache.get(id) || '' };
-    const inline = ['image', 'video', 'audio'].includes(kindCls(item.kind));
+    const inline = !isMultipart(item) && ['image', 'video', 'audio'].includes(kindCls(item.kind));
     if (!inline) { renderPreviewModal(); return; }
     if (state.preview.url) { renderPreviewModal(); return; }
     state.preview.loading = true;
@@ -1504,10 +1524,21 @@
     const item = state.items.find((i) => i.id === p.id);
     if (!item) { closeModal(); return; }
     const kind = kindCls(item.kind);
-    const inline = ['image', 'video', 'audio'].includes(kind);
+    const multi = isMultipart(item);
+    const partCount = partCountOf(item);
+    const incomplete = isIncompleteParts(item);
+    const inline = !multi && ['image', 'video', 'audio'].includes(kind);
     let stageHtml = '';
     if (!inline) {
-      stageHtml = `
+      stageHtml = multi ? `
+        <div class="preview-stage light">
+          <div class="preview-doc-art preview-multi-art">
+            <div class="file-icon k-${kind}">${icon('parts', 38)}</div>
+            <strong>${esc(item.fileName)}</strong>
+            <span>Stored as ${plural(partCount, 'part')} in your Saved Messages. Download to reassemble the original single file${item.size ? ` (${fmtSize(item.size)})` : ''}.</span>
+            ${multipartBadge(item)}
+          </div>
+        </div>` : `
         <div class="preview-stage light">
           <div class="preview-doc-art">
             <div class="file-icon k-${kind}">${icon(kindIcon(kind), 38)}</div>
@@ -1546,6 +1577,7 @@
             <div class="preview-details">
               <p class="preview-desc${desc ? '' : ' none'}">${desc ? esc(desc) : 'No description added yet.'}</p>
               <div class="preview-tags">${tags.length ? tags.map((t) => `<button type="button" class="tag-chip" data-action="preview-filter-tag" data-tag="${escAttr(t)}" title="Show all files tagged #${escAttr(t)}">#${esc(t)}</button>`).join('') : '<span class="tag-none">No tags yet</span>'}</div>
+              ${multi ? `<div class="parts-info${incomplete ? ' incomplete' : ''}">${icon('parts', 18)}<div><strong>${incomplete ? 'Some parts are missing' : `Stored in ${plural(partCount, 'part')}`}</strong><span>${incomplete ? 'One or more parts are missing from Saved Messages. Restore them and sync before downloading.' : 'Downloading verifies every part and joins them into one original file. You will not receive separate part files.'}</span></div></div>` : ''}
               <div class="meta-grid">
                 <div><div class="meta-k">Type</div><div class="meta-v">${esc(item.ext ? item.ext.toUpperCase() : 'File')} · ${esc(kindLabel(kind))}</div></div>
                 <div><div class="meta-k">Size</div><div class="meta-v">${fmtSize(item.size)}</div></div>

@@ -284,6 +284,10 @@ h1, h2, h3, p { margin: 0; }
 .file-name { font-size: 13.6px; font-weight: 610; color: #12203a; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; letter-spacing: -0.005em; }
 .file-meta { display: flex; align-items: center; gap: 6px; margin-top: 2px; font-size: 11.8px; color: #8492a6; white-space: nowrap; overflow: hidden; }
 .file-meta .sep { opacity: 0.55; }
+.part-badge { display: inline-flex; align-items: center; gap: 4px; height: 20px; padding: 0 7px; border-radius: 6px; background: #eef2ff; color: #4054b8; border: 1px solid #dbe2fb; font-size: 10.6px; font-weight: 660; white-space: nowrap; letter-spacing: 0.01em; flex: none; }
+.part-badge .icon { flex: none; }
+.part-badge.incomplete { background: #fff4e5; color: #a95c10; border-color: #f6ddbb; }
+.file-meta .part-badge { height: 19px; }
 .file-tags { display: flex; flex-wrap: wrap; align-items: center; gap: 5px; min-width: 0; max-height: 46px; overflow: hidden; }
 .tag-chip { display: inline-flex; align-items: center; gap: 2px; height: 23px; padding: 0 8px; border-radius: 7px; background: #edf5ff; color: #2266b0; font-size: 11.4px; font-weight: 620; white-space: nowrap; letter-spacing: 0.005em; transition: background 0.12s, color 0.12s; max-width: 100%; overflow: hidden; text-overflow: ellipsis; }
 button.tag-chip:hover { background: #dcecff; color: #1558a0; }
@@ -309,6 +313,7 @@ button.tag-chip:hover { background: #dcecff; color: #1558a0; }
 .card-actions .icon-btn { width: 30px; height: 30px; border-radius: 8px; }
 .card-name { font-size: 13.4px; font-weight: 630; color: #12203a; line-height: 1.36; display: -webkit-box; -webkit-line-clamp: 2; -webkit-box-orient: vertical; overflow: hidden; word-break: break-word; min-height: 36px; }
 .card-meta { margin-top: 4px; font-size: 11.8px; color: #8492a6; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+.card-badges { margin-top: 6px; }
 .card-tags { margin-top: auto; padding-top: 11px; display: flex; flex-wrap: wrap; gap: 5px; max-height: 51px; overflow: hidden; }
 
 /* Empty */
@@ -450,6 +455,14 @@ button.tag-chip:hover { background: #dcecff; color: #1558a0; }
 .preview-desc.none { color: #97a4b6; font-style: italic; }
 .preview-tags { display: flex; flex-wrap: wrap; gap: 6px; min-height: 24px; }
 .preview-tags .tag-chip { height: 25px; padding: 0 9px; font-size: 11.8px; cursor: pointer; }
+.preview-doc-art .part-badge { height: 24px; padding: 0 10px; font-size: 11.3px; margin-top: 2px; }
+.parts-info { display: flex; align-items: flex-start; gap: 10px; margin-top: 13px; padding: 10px 12px; border-radius: 11px; background: #f1f7ff; border: 1px solid #dbe9fb; color: #36506f; font-size: 12px; line-height: 1.5; }
+.parts-info > .icon { color: #2b82df; flex: none; margin-top: 1px; }
+.parts-info strong { display: block; font-size: 12.5px; color: #1c3659; font-weight: 650; margin-bottom: 1px; }
+.parts-info span { display: block; color: #647b97; }
+.parts-info.incomplete { background: #fff8ee; border-color: #f6dfbe; }
+.parts-info.incomplete > .icon { color: #d18a1f; }
+.parts-info.incomplete strong { color: #8a5410; }
 .meta-grid { display: grid; grid-template-columns: repeat(3, minmax(0, 1fr)); gap: 10px; margin-top: 16px; padding-top: 14px; border-top: 1px solid var(--line-soft); }
 .meta-k { font-size: 10.4px; font-weight: 700; letter-spacing: 0.09em; text-transform: uppercase; color: #8b9aae; }
 .meta-v { margin-top: 3px; font-size: 12.8px; font-weight: 560; color: #22344f; word-break: break-word; user-select: text; }

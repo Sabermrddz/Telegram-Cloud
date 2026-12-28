@@ -1,7 +1,7 @@
 {
   "name": "telegram-cloud",
   "productName": "Telegram Cloud",
-  "version": "1.0.1",
+  "version": "1.0.2",
   "description": "Turn your Telegram Saved Messages into a private, searchable personal cloud drive.",
   "author": "Telegram Cloud",
   "license": "MIT",
@@ -10,8 +10,9 @@
   "scripts": {
     "start": "electron .",
     "demo": "electron . --demo",
-    "test": "node tests/meta.test.js",
-    "test:e2e": "node scripts/e2e.js",
+    "test": "node tests/meta.test.js && node tests/multipart.test.js",
+    "test:e2e": "node scripts/e2e.js && node scripts/e2e-multipart.js",
+    "test:e2e:multipart": "node scripts/e2e-multipart.js",
     "dist": "electron-builder --win"
   },
   "dependencies": {

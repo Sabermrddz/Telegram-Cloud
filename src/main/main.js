@@ -13,9 +13,20 @@ const {
   TelegramService, toUserMessage, isAuthError, localError, errorCode, normalizePhone, PHOTO_MAX_BYTES,
 } = require('./telegram-service');
 const { DemoService } = require('./demo-service');
+const { multipartPlan } = require('./multipart');
 
 const isDemo = process.argv.includes('--demo') || process.env.TGCLOUD_DEMO === '1';
 const isTest = !!process.env.TGCLOUD_DATA_DIR;
+
+function envPositive(name) {
+  const n = Number(process.env[name]);
+  return Number.isFinite(n) && n > 0 ? Math.floor(n) : undefined;
+}
+
+const multipartOptions = {
+  multipartThreshold: envPositive('TGCLOUD_MULTIPART_THRESHOLD'),
+  partSize: envPositive('TGCLOUD_PART_SIZE'),
+};
 
 let dataDir = process.env.TGCLOUD_DATA_DIR
   ? path.resolve(process.env.TGCLOUD_DATA_DIR)
@@ -34,6 +45,7 @@ let lastSyncAt = 0;
 let syncing = false;
 let syncPromise = null;
 let syncEpoch = 0;
+let libraryRevision = 0;
 let initPromise = null;
 
 function sendEvent(payload) {
@@ -43,6 +55,7 @@ function sendEvent(payload) {
 function makeRealService() {
   return new TelegramService({
     cacheDir: path.join(dataDir, 'preview-cache'),
+    ...multipartOptions,
     onAuth: (auth) => {
       authData = { ...auth };
       store.saveAuth(authData);
@@ -50,9 +63,39 @@ function makeRealService() {
   });
 }
 
+function makeDemoService(startLoggedIn) {
+  return new DemoService({ dataDir, startLoggedIn, ...multipartOptions });
+}
+
 function prefillFrom(auth) {
   if (!auth || !auth.apiId) return null;
   return { apiId: auth.apiId || '', apiHash: auth.apiHash || '', phoneNumber: auth.phoneNumber || '' };
+}
+
+function normalizeParts(rawParts) {
+  if (!Array.isArray(rawParts)) return [];
+  const seen = new Set();
+  const parts = [];
+  for (let i = 0; i < rawParts.length; i++) {
+    const p = rawParts[i];
+    if (!p || typeof p !== 'object') continue;
+    const messageId = Number(p.messageId);
+    const index = p.index == null ? i : Number(p.index);
+    if (!Number.isInteger(messageId) || messageId <= 0 || !Number.isInteger(index) || index < 0 || seen.has(index)) continue;
+    seen.add(index);
+    const size = Number(p.size);
+    const part = {
+      index,
+      messageId,
+      fileName: String(p.fileName || ''),
+      size: Number.isFinite(size) && size >= 0 ? size : null,
+      sha256: typeof p.sha256 === 'string' ? p.sha256 : '',
+    };
+    if (p.missing) part.missing = true;
+    parts.push(part);
+  }
+  parts.sort((a, b) => a.index - b.index);
+  return parts;
 }
 
 function normalizeItem(raw) {
@@ -63,7 +106,9 @@ function normalizeItem(raw) {
   const mime = String(raw.mime || mimeFor(ext) || '');
   const tags = normalizeTags(raw.tags || []);
   const caption = String(raw.caption || '');
-  return {
+  const parts = raw.mediaType === 'photo' ? [] : normalizeParts(raw.parts);
+  const multi = parts.length > 0;
+  const item = {
     id,
     fileName: String(raw.fileName || `file_${id}${ext ? '.' + ext : ''}`),
     ext,
@@ -74,8 +119,15 @@ function normalizeItem(raw) {
     caption,
     description: raw.description != null ? String(raw.description) : parseCaption(caption).description,
     tags,
-    mediaType: raw.mediaType === 'photo' ? 'photo' : 'document',
+    mediaType: raw.mediaType === 'photo' ? 'photo' : multi ? 'multipart' : 'document',
   };
+  if (multi) {
+    item.parts = parts;
+    item.partCount = parts.length;
+    item.storedSize = parts.reduce((sum, p) => sum + (Number(p.size) || 0), 0);
+    item.complete = raw.complete !== false && !parts.some((p) => p.missing);
+  }
+  return item;
 }
 
 function persistIndex() {
@@ -93,6 +145,9 @@ function broadcastIndex() {
 
 function afterLogin() {
   accountId = String(state.me.id);
+  if (!isDemo && service && service.cacheDir) {
+    service.cacheDir = path.join(dataDir, 'preview-cache', accountId);
+  }
   if (isDemo) {
     items = new Map();
     lastSyncAt = 0;
@@ -111,6 +166,7 @@ function afterLogin() {
       lastSyncAt = 0;
     }
   }
+  broadcastIndex();
   void triggerSync();
 }
 
@@ -119,6 +175,8 @@ function triggerSync() {
   if (!service || state.screen !== 'app') return Promise.resolve();
   syncing = true;
   const epoch = syncEpoch;
+  const revision = libraryRevision;
+  let rerun = false;
   sendEvent({ type: 'sync', syncing: true });
   syncPromise = (async () => {
     try {
@@ -132,6 +190,11 @@ function triggerSync() {
         }
       });
       if (epoch !== syncEpoch) return;
+      if (revision !== libraryRevision) {
+        // Do not replace newer local state with a sync snapshot queried before a mutation.
+        rerun = true;
+        return;
+      }
       const next = new Map();
       for (const raw of remote || []) {
         const it = normalizeItem(raw);
@@ -151,6 +214,7 @@ function triggerSync() {
         syncing = false;
         syncPromise = null;
         sendEvent({ type: 'sync', syncing: false });
+        if (rerun) queueMicrotask(() => void triggerSync());
       }
     }
   })();
@@ -160,7 +224,7 @@ function triggerSync() {
 async function initAuth() {
   store = new AppStore(dataDir, safeStorage);
   if (isDemo) {
-    service = new DemoService({ dataDir, startLoggedIn: process.env.TGCLOUD_DEMO_LOGIN !== '1' });
+    service = makeDemoService(process.env.TGCLOUD_DEMO_LOGIN !== '1');
     if (!service.authorized) {
       state = { screen: 'login', prefill: null };
       return;
@@ -212,9 +276,11 @@ async function describeFiles(paths) {
       const name = path.basename(resolved);
       const ext = extOf(name);
       const mime = mimeFor(ext);
+      const plan = multipartPlan(st.size, multipartOptions.multipartThreshold, multipartOptions.partSize);
       out.push({
         path: resolved, name, size: st.size, ext, mime, kind: kindFor(ext, mime),
         compressible: isPhotoCompressible(ext) && st.size <= PHOTO_MAX_BYTES,
+        multipart: plan.multipart, partCount: plan.partCount,
       });
     } catch (e) { /* skip unreadable path */ }
   }
@@ -238,7 +304,7 @@ function registerIpc() {
   }));
 
   ipcMain.handle('auth:request-code', (_e, payload) => wrap(async () => {
-    if (!service) service = isDemo ? new DemoService({ dataDir, startLoggedIn: false }) : makeRealService();
+    if (!service) service = isDemo ? makeDemoService(false) : makeRealService();
     const res = await service.requestCode(payload || {});
     if (!isDemo) {
       authData = {
@@ -275,7 +341,7 @@ function registerIpc() {
 
   ipcMain.handle('auth:reconnect', () => wrap(async () => {
     if (isDemo) {
-      if (!service) service = new DemoService({ dataDir, startLoggedIn: false });
+      if (!service) service = makeDemoService(false);
       const me = await service.reconnect();
       state = { screen: 'app', me };
       afterLogin();
@@ -351,6 +417,7 @@ function registerIpc() {
     const item = normalizeItem(await service.sendFile({ filePath, fileName, mode, tags, description, onProgress }));
     if (!item) throw localError('Telegram accepted the upload but did not return the saved file.');
     items.set(item.id, item);
+    libraryRevision++;
     lastSyncAt = Date.now();
     persistIndex();
     broadcastIndex();
@@ -384,6 +451,9 @@ function registerIpc() {
     if (state.screen !== 'app' || !service) throw localError('Connect to Telegram to preview files.');
     const item = items.get(Number(payload && payload.id));
     if (!item) throw localError('That file is not in your library anymore.');
+    if (item.mediaType === 'multipart') {
+      throw localError('Preview is not available for multi-part files. Download the file to reassemble the original.');
+    }
     const localPath = await service.getPreviewPath(item);
     return { url: pathToFileURL(localPath).href, mime: item.mime };
   }));
@@ -400,6 +470,7 @@ function registerIpc() {
     const parsed = parseCaption(caption);
     const updated = { ...item, caption, description: parsed.description, tags: parsed.tags };
     items.set(id, updated);
+    libraryRevision++;
     persistIndex();
     broadcastIndex();
     return { item: updated };
@@ -410,8 +481,21 @@ function registerIpc() {
     const raw = payload && payload.ids;
     const ids = (Array.isArray(raw) ? raw : [raw]).map(Number).filter((n) => Number.isFinite(n));
     if (!ids.length) throw localError('Nothing to delete.');
-    await service.deleteMessages(ids);
+    const messageIds = new Set(ids);
+    for (const id of ids) {
+      const target = items.get(id);
+      if (target && target.mediaType === 'multipart' && Array.isArray(target.parts)) {
+        for (const part of target.parts) {
+          const mid = Number(part.messageId);
+          if (Number.isFinite(mid) && mid > 0) messageIds.add(mid);
+        }
+      }
+    }
+    await service.deleteMessages([...messageIds]);
     for (const id of ids) items.delete(id);
+    libraryRevision++;
+    // An active sync will notice the changed revision and retry from Telegram.
+    if (!syncing) await triggerSync();
     persistIndex();
     broadcastIndex();
     return { deleted: ids };

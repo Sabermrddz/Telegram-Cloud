@@ -7,6 +7,10 @@ const {
   extOf, kindFor, mimeFor, parseCaption, buildCaption, isPhotoCompressible, formatDateForName,
 } = require('./meta');
 const { readJson, writeJsonAtomic } = require('./store');
+const {
+  multipartPlan, newGroupId, partFileName, buildManifest, multipartItemFromManifest,
+  isMultipartItem, splitFileRange, sha256File, appendFileTo, safeUnlink,
+} = require('./multipart');
 
 const sleep = (ms) => new Promise((resolve) => setTimeout(resolve, ms));
 const HOUR = 3600;
@@ -18,11 +22,13 @@ function demoError(message) {
 }
 
 class DemoService {
-  constructor({ dataDir, startLoggedIn = true } = {}) {
+  constructor({ dataDir, startLoggedIn = true, multipartThreshold, partSize } = {}) {
     this.dataDir = dataDir;
     this.storeDir = path.join(dataDir, 'demo-store');
     this.assetsDir = path.join(__dirname, '..', '..', 'assets', 'demo');
     this.metaPath = path.join(this.storeDir, 'index.json');
+    this.multipartThreshold = multipartThreshold;
+    this.partSize = partSize;
     this.authorized = startLoggedIn;
     this.pending = null;
     this.me = {
@@ -40,7 +46,7 @@ class DemoService {
     this._loaded = true;
     fs.mkdirSync(this.storeDir, { recursive: true });
     const saved = readJson(this.metaPath, null);
-    if (saved && Array.isArray(saved.items) && saved.items.length) {
+    if (saved && Array.isArray(saved.items)) {
       this.items = saved.items;
       this.nextId = Number(saved.nextId) || this.nextId;
       for (const [id, rel] of Object.entries(saved.files || {})) this.files.set(Number(id), path.join(this.storeDir, rel));
@@ -162,7 +168,6 @@ class DemoService {
     const st = await fsp.stat(filePath);
     const caption = buildCaption(description, tags);
     const parsed = parseCaption(caption);
-    const id = this.nextId++;
     const ext = extOf(fileName);
     const compress = mode === 'compressed' && isPhotoCompressible(ext) && st.size <= 10 * 1024 * 1024;
     const date = Math.floor(Date.now() / 1000);
@@ -171,6 +176,14 @@ class DemoService {
       await sleep(55);
       if (onProgress) onProgress(i / steps);
     }
+    const plan = multipartPlan(st.size, this.multipartThreshold, this.partSize);
+    if (plan.multipart) {
+      return this._saveMultipart({
+        filePath, fileName, ext, caption, description: parsed.description, tags: parsed.tags,
+        st, plan, date,
+      });
+    }
+    const id = this.nextId++;
     let item;
     let local;
     if (compress) {
@@ -195,9 +208,49 @@ class DemoService {
     return { ...item };
   }
 
+  async _saveMultipart({ filePath, fileName, ext, caption, description, tags, st, plan, date }) {
+    const count = plan.partCount;
+    const chunkSize = plan.partSize;
+    const groupId = newGroupId();
+    const parts = [];
+    const created = [];
+    try {
+      for (let i = 0; i < count; i++) {
+        const start = i * chunkSize;
+        const end = Math.min(st.size, start + chunkSize);
+        const size = end - start;
+        const messageId = this.nextId++;
+        const pName = partFileName(fileName, i, count);
+        const local = path.join(this.storeDir, `${messageId}.tgpart`);
+        const { sha256 } = await splitFileRange(filePath, start, end, local);
+        this.files.set(messageId, local);
+        created.push(messageId);
+        parts.push({ index: i, messageId, fileName: pName, size, sha256 });
+      }
+      const manifest = buildManifest({
+        groupId, name: fileName, size: st.size, ext, mime: mimeFor(ext), parts,
+        partSize: chunkSize, createdAt: date,
+      });
+      const id = this.nextId++;
+      const item = multipartItemFromManifest(manifest, { id, caption, date });
+      this.items.push(item);
+      this._persist();
+      return { ...item };
+    } catch (err) {
+      for (const messageId of created) {
+        const local = this.files.get(messageId);
+        this.files.delete(messageId);
+        if (local) await safeUnlink(local);
+      }
+      throw err;
+    }
+  }
+
   async downloadFile({ id, destPath, onProgress }) {
     this._requireAuth();
     this._ensureLoaded();
+    const item = this.items.find((i) => i.id === Number(id));
+    if (isMultipartItem(item)) return this._downloadMultipart(item, destPath, onProgress);
     const local = this.files.get(Number(id));
     if (!local || !fs.existsSync(local)) throw demoError('This file is no longer in your Saved Messages.');
     const st = fs.statSync(local);
@@ -210,9 +263,49 @@ class DemoService {
     return destPath;
   }
 
+  async _downloadMultipart(item, destPath, onProgress) {
+    const parts = item.parts.slice().sort((a, b) => a.index - b.index);
+    const total = Number(item.size) || parts.reduce((sum, p) => sum + (Number(p.size) || 0), 0) || 1;
+    await fsp.mkdir(path.dirname(destPath), { recursive: true });
+    const tmpPath = `${destPath}.tgcloud-${process.pid}-${Date.now()}.tmp`;
+    await fsp.writeFile(tmpPath, '');
+    try {
+      let done = 0;
+      for (let i = 0; i < parts.length; i++) {
+        const part = parts[i];
+        const local = this.files.get(Number(part.messageId));
+        if (!local || !fs.existsSync(local)) {
+          throw demoError(`Part ${i + 1} of ${parts.length} is missing from your Saved Messages. Download cancelled.`);
+        }
+        if (part.sha256) {
+          const actual = await sha256File(local);
+          if (actual !== part.sha256) {
+            throw demoError(`Part ${i + 1} of ${parts.length} failed its integrity check. Download cancelled.`);
+          }
+        }
+        const partSize = Number(part.size) || fs.statSync(local).size;
+        for (let step = 1; step <= 3; step++) {
+          await sleep(25);
+          if (onProgress) onProgress((done + (partSize * step) / 3) / total, null, total);
+        }
+        await appendFileTo(local, tmpPath);
+        done += partSize;
+      }
+      if (onProgress) onProgress(1, total, total);
+      await fsp.rename(tmpPath, destPath);
+      return destPath;
+    } catch (err) {
+      await safeUnlink(tmpPath);
+      throw err;
+    }
+  }
+
   async getPreviewPath(item) {
     this._requireAuth();
     this._ensureLoaded();
+    if (isMultipartItem(item)) {
+      throw demoError('Preview is not available for multi-part files. Download the file to reassemble the original.');
+    }
     const local = this.files.get(Number(item.id));
     if (!local || !fs.existsSync(local)) throw demoError('This file is no longer in your Saved Messages.');
     if (item.kind === 'image') return local;
@@ -235,8 +328,13 @@ class DemoService {
     this._requireAuth();
     this._ensureLoaded();
     const set = new Set(ids.map(Number));
+    const targets = this.items.filter((i) => set.has(i.id));
+    const fileIds = new Set(set);
+    for (const target of targets) {
+      if (isMultipartItem(target)) for (const p of target.parts) fileIds.add(Number(p.messageId));
+    }
     this.items = this.items.filter((i) => !set.has(i.id));
-    for (const id of set) {
+    for (const id of fileIds) {
       const local = this.files.get(id);
       if (local) { try { await fsp.unlink(local); } catch (e) { /* ignore */ } }
       this.files.delete(id);
