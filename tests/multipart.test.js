@@ -1,6 +1,7 @@
 'use strict';
 
 const assert = require('node:assert/strict');
+const crypto = require('node:crypto');
 const fs = require('node:fs');
 const fsp = fs.promises;
 const os = require('node:os');
@@ -31,6 +32,10 @@ async function main() {
     assert.equal(over.multipart, true);
     assert.ok(over.partCount >= 2);
     assert.ok(over.partSize < 2 * GB);
+    const exact = mp.multipartPlan(mp.MULTIPART_THRESHOLD_BYTES + 1);
+    assert.equal(exact.multipart, true);
+    assert.equal(exact.partCount, 2);
+    assert.equal(exact.partSize, mp.MULTIPART_PART_BYTES);
     const big = mp.multipartPlan(5 * GB);
     assert.equal(big.multipart, true);
     assert.equal(big.partCount, Math.ceil((5 * GB) / mp.MULTIPART_PART_BYTES));
@@ -55,6 +60,9 @@ async function main() {
     assert.equal(mp.isPartFileName('normal.mp4'), false);
     const longName = mp.partFileName('a'.repeat(300) + '.bin', 1, 2);
     assert.ok(longName.length <= 200);
+    const longExt = mp.partFileName('a.' + 'b'.repeat(250), 0, 4);
+    assert.ok(longExt.length <= 180);
+    assert.match(longExt, /part001of004\.tgpart$/);
     assert.equal(mp.isPartCaption(mp.partCaption(1, 3)), true);
     assert.equal(mp.isPartCaption('Some ordinary caption'), false);
   });
@@ -82,6 +90,10 @@ async function main() {
     assert.equal(mp.parseManifest({ ...manifest, size: 0 }), null);
     assert.equal(mp.parseManifest({ ...manifest, groupId: 'not-hex' }), null);
     assert.equal(mp.parseManifest({ ...manifest, name: '..' }), null);
+    assert.equal(mp.parseManifest({ ...manifest, name: '../report.pdf' }), null);
+    assert.equal(mp.parseManifest({ ...manifest, parts: [parts[0], { ...parts[1], messageId: parts[0].messageId }] }), null);
+    assert.equal(mp.parseManifest({ ...manifest, parts: [{ ...parts[0], index: 1 }, { ...parts[1], index: 2 }] }), null);
+    assert.equal(mp.parseManifest({ ...manifest, parts: [{ ...parts[0], fileName: 'wrong.part001of002.tgpart' }, parts[1]] }), null);
   });
 
   await test('manifest to dashboard item marks present and missing parts', () => {
@@ -130,6 +142,32 @@ async function main() {
       assert.ok(rebuilt.equals(original));
       assert.equal(await mp.sha256File(out), await mp.sha256File(source));
       assert.equal(a.sha256, await mp.sha256File(p1));
+    } finally {
+      await fsp.rm(dir, { recursive: true, force: true });
+    }
+  });
+
+  await test('multi-megabyte files stream-split and reassemble with matching hashes', async () => {
+    const dir = await fsp.mkdtemp(path.join(os.tmpdir(), 'tgcloud-mp-stream-'));
+    try {
+      const original = crypto.randomBytes(6 * 1024 * 1024 + 123);
+      const source = path.join(dir, 'large.bin');
+      await fsp.writeFile(source, original);
+      const chunkSize = 2 * 1024 * 1024;
+      const parts = [];
+      for (let offset = 0, index = 0; offset < original.length; offset += chunkSize, index++) {
+        const end = Math.min(original.length, offset + chunkSize);
+        const dest = path.join(dir, `part-${index}`);
+        const { size, sha256 } = await mp.splitFileRange(source, offset, end, dest);
+        parts.push({ dest, size, sha256 });
+      }
+      assert.equal(parts.length, 4);
+      const out = path.join(dir, 'reassembled.bin');
+      await fsp.writeFile(out, '');
+      for (const part of parts) await mp.appendFileTo(part.dest, out);
+      assert.equal(fs.statSync(out).size, original.length);
+      assert.equal(await mp.sha256File(out), await mp.sha256File(source));
+      assert.ok((await fsp.readFile(out)).equals(original));
     } finally {
       await fsp.rm(dir, { recursive: true, force: true });
     }
@@ -371,6 +409,48 @@ async function main() {
     const tampered = (await svc.sync.call(Object.assign(Object.create(TelegramService.prototype), { _client: makeClient(tamperedMessages) }))).find((i) => i.id === 12);
     assert.equal(tampered.complete, false);
     assert.equal(tampered.parts[1].missing, true);
+  });
+
+  await test('DemoService rejects corrupt or missing parts without touching the destination, then assembles the original', async () => {
+    const { DemoService } = require(path.join(__dirname, '..', 'src', 'main', 'demo-service.js'));
+    const dir = await fsp.mkdtemp(path.join(os.tmpdir(), 'tgcloud-demo-mp-'));
+    try {
+      const original = Buffer.alloc(250);
+      for (let i = 0; i < original.length; i++) original[i] = (i * 17 + 3) % 256;
+      const source = path.join(dir, 'source.bin');
+      await fsp.writeFile(source, original);
+      const dataDir = path.join(dir, 'profile');
+      const svc = new DemoService({ dataDir, startLoggedIn: true, multipartThreshold: 100, partSize: 60 });
+      const item = await svc.sendFile({
+        filePath: source, fileName: 'snapshot.bin', mode: 'file',
+        tags: ['backup'], description: 'Nightly snapshot',
+      });
+      assert.equal(item.mediaType, 'multipart');
+      assert.equal(item.partCount, 5);
+      assert.equal(item.complete, true);
+      assert.deepEqual(item.tags, ['backup']);
+      assert.equal((await svc.sync()).filter((i) => i.id === item.id).length, 1);
+
+      const existing = path.join(dir, 'out.bin');
+      await fsp.writeFile(existing, 'KEEP ME');
+      const partPath = (index) => path.join(dataDir, 'demo-store', `${item.parts[index].messageId}.tgpart`);
+      await fsp.writeFile(partPath(2), Buffer.alloc(60, 0));
+      await assert.rejects(() => svc.downloadFile({ id: item.id, destPath: existing }), /integrity check/);
+      assert.equal(await fsp.readFile(existing, 'utf8'), 'KEEP ME');
+      assert.equal(fs.readdirSync(dir).filter((n) => n.includes('.tgcloud-')).length, 0);
+
+      await fsp.unlink(partPath(2));
+      await assert.rejects(() => svc.downloadFile({ id: item.id, destPath: existing }), /Part 3 of 5 is missing/);
+      assert.equal(await fsp.readFile(existing, 'utf8'), 'KEEP ME');
+      assert.equal(fs.readdirSync(dir).filter((n) => n.includes('.tgcloud-')).length, 0);
+
+      await fsp.writeFile(partPath(2), original.subarray(120, 180));
+      await svc.downloadFile({ id: item.id, destPath: existing });
+      assert.ok((await fsp.readFile(existing)).equals(original));
+      assert.equal(fs.readdirSync(dir).filter((n) => n.includes('.tgcloud-')).length, 0);
+    } finally {
+      await fsp.rm(dir, { recursive: true, force: true });
+    }
   });
 
   console.log(`\n${passed} multipart checks passed.`);

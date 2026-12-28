@@ -54,9 +54,16 @@ function partFileName(name, index, count) {
   const stem = dot > 0 ? original.slice(0, dot) : original;
   const ext = dot > 0 ? original.slice(dot) : '';
   const tag = `.part${String(index + 1).padStart(3, '0')}of${String(count).padStart(3, '0')}`;
-  const maxStem = Math.max(16, 180 - tag.length - ext.length - PART_SUFFIX.length);
-  const clipped = stem.length > maxStem ? stem.slice(0, maxStem) : stem;
-  return `${clipped || 'file'}${ext}${tag}${PART_SUFFIX}`;
+  const tail = `${tag}${PART_SUFFIX}`;
+  const budget = 180;
+  let useStem = stem || 'file';
+  let useExt = ext;
+  if (useStem.length + useExt.length + tail.length > budget) {
+    const extRoom = Math.max(0, budget - tail.length - Math.min(useStem.length, 80));
+    useExt = useExt.slice(0, Math.min(useExt.length, extRoom));
+    useStem = useStem.slice(0, Math.max(1, budget - tail.length - useExt.length));
+  }
+  return `${useStem}${useExt}${tail}`;
 }
 
 function isPartFileName(name) {
