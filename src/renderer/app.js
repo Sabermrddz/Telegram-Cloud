@@ -197,6 +197,7 @@
     modal: null,
     lastFocus: null,
   };
+  let stateEventVersion = 0;
 
   const els = {};
 
@@ -225,10 +226,16 @@
     startTicker();
 
     try {
-      const res = await cloud.getState();
-      if (!res || !res.ok || !res.state) { showFatal((res && res.error) || 'Could not load the app state.'); return; }
       cloud.onEvent(handleEvent);
-      applySnapshot(res.state);
+      for (let attempt = 0; ; attempt++) {
+        const version = stateEventVersion;
+        const res = await cloud.getState();
+        if (!res || !res.ok || !res.state) { showFatal((res && res.error) || 'Could not load the app state.'); return; }
+        if (stateEventVersion === version || attempt >= 8) {
+          applySnapshot(res.state);
+          break;
+        }
+      }
     } catch (err) {
       showFatal(String((err && err.message) || err));
     }
@@ -307,6 +314,7 @@
 
   function handleEvent(ev) {
     if (!ev || !ev.type) return;
+    if (ev.type === 'index' || ev.type === 'sync') stateEventVersion++;
     switch (ev.type) {
       case 'index': {
         state.items = Array.isArray(ev.items) ? ev.items : [];

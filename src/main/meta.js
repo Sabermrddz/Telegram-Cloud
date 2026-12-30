@@ -132,11 +132,24 @@ const CAPTION_LIMIT = 1024;
 
 function buildCaption(description, tags) {
   const tagList = normalizeTags(tags);
-  const tagLine = tagList.map((t) => '#' + t).join(' ');
   let desc = String(description || '').replace(/\r\n/g, '\n').trim();
+  let keptTags = tagList;
+  let tagLine = keptTags.map((t) => '#' + t).join(' ');
+  if (tagLine.length > CAPTION_LIMIT) {
+    keptTags = [];
+    let used = 0;
+    for (const tag of tagList) {
+      const token = '#' + tag;
+      const extra = token.length + (used ? 1 : 0);
+      if (used + extra > CAPTION_LIMIT) break;
+      keptTags.push(tag);
+      used += extra;
+    }
+    tagLine = keptTags.map((t) => '#' + t).join(' ');
+  }
   if (!tagLine) return desc.slice(0, CAPTION_LIMIT);
   const room = CAPTION_LIMIT - tagLine.length - 2;
-  if (room < 1) return tagLine.slice(0, CAPTION_LIMIT);
+  if (room < 1) return tagLine;
   if (desc.length > room) {
     desc = desc.slice(0, Math.max(0, room - 1)).replace(/\s+$/, '') + '…';
   }

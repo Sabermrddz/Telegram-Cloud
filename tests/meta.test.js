@@ -92,6 +92,17 @@ test('buildCaption keeps the Telegram 1024 character limit', () => {
   assert.ok(onlyTags.length <= meta.CAPTION_LIMIT);
 });
 
+test('buildCaption keeps whole tags when many long tags approach the caption limit', () => {
+  const tags = Array.from({ length: 20 }, (_, i) => `tag${String(i).padStart(2, '0')}_` + 'x'.repeat(44));
+  const caption = meta.buildCaption('description '.repeat(200), tags);
+  assert.ok(caption.length <= meta.CAPTION_LIMIT, `length ${caption.length}`);
+  const parsed = meta.parseCaption(caption);
+  assert.ok(parsed.tags.length > 0 && parsed.tags.length < tags.length);
+  assert.ok(parsed.tags.every((tag) => tags.includes(tag)));
+  assert.ok(parsed.description.length > 0);
+  assert.ok(caption.endsWith(parsed.tags.map((tag) => '#' + tag).join(' ')));
+});
+
 test('photo compression only qualifies JPG and PNG', () => {
   assert.equal(meta.isPhotoCompressible('jpg'), true);
   assert.equal(meta.isPhotoCompressible('JPEG'), true);

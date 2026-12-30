@@ -154,7 +154,7 @@ scripts/e2e-multipart.js Multi-part upload/download end-to-end test against the 
 ## Development
 
 ```powershell
-npm test           # unit tests (14 metadata/caption checks + 12 multi-part/transfer checks)
+npm test           # unit tests (15 metadata/caption checks + 12 multi-part/transfer checks)
 npm run test:e2e   # launches Electron with the demo backend and drives the full UI (65 checks + 41 multi-part checks)
 npm run test:e2e:multipart  # only the multi-part end-to-end test
 npm run dist       # builds the Windows NSIS installer + win-unpacked into dist/
